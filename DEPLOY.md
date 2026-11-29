@@ -99,7 +99,7 @@ PORT=5001
 AI_SERVICE_PORT=8001
 
 # Database & AI Service (Internal Docker Network)
-MONGO_URI=mongodb://mongo:27017/trustlayer
+MONGODB_URI=mongodb://mongo:27017/trustlayer
 AI_SERVICE_URL=http://ai-service:8001
 
 # Storage

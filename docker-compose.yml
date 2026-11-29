@@ -57,7 +57,9 @@ services:
       - .env
     environment:
       - PORT=5001
-      - MONGO_URI=mongodb://mongo:27017/trustlayer
+      # MONGODB_URI takes precedence over MONGO_URI in server/src/config/env.ts,
+      # so it must be set here to override the localhost value from .env
+      - MONGODB_URI=mongodb://mongo:27017/trustlayer
       - AI_SERVICE_URL=http://ai-service:8001
       - UPLOAD_DIR=/app/uploads
     depends_on:
