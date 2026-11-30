@@ -3,9 +3,6 @@ import os from 'os';
 import path from 'path';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
-import { writeFile, unlink } from 'fs/promises';
-import os from 'os';
-import path from 'path';
 
 import { connectDB } from './config/database';
 import { User } from './models/User';
@@ -135,34 +132,9 @@ Enterprise SLA guarantees 99.9% uptime for AI model verification workloads. All 
     } finally {
       fs.rmSync(tempFilePath, { force: true });
     }
+  } else {
+    console.log('   ℹ️ Demo reference document already exists.');
   }
-
-
-          const ingestResult = await aiServiceClient.ingestDocument(
-            workspaceIdStr,
-            doc._id.toString(),
-            tempFilePath,
-            sampleDocTitle
-          );
-
-          doc.status = 'indexed';
-          doc.chunksCount = ingestResult?.chunks_count || 3;
-          await doc.save();
-
-          console.log(`   ✅ Ingested demo reference document: "${sampleDocTitle}"`);
-        } catch (ingestErr) {
-          console.warn('   ⚠️ AI Service ingestion failed, applying fallback:', ingestErr);
-
-          doc.status = 'indexed';
-          doc.chunksCount = 3;
-          await doc.save();
-        } finally {
-          await unlink(tempFilePath).catch(() => {});
-        }
-      }
-    } else {
-      console.log('   ℹ️ Demo reference document already exists.');
-    }
 
     // 4. Seed Realistic Verification History
     const existingChecks = await CheckResult.countDocuments({
