@@ -10,7 +10,12 @@ import { validate } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { UsageService, PLAN_LIMITS } from '../services/usageService';
 import { RazorpayService } from '../services/razorpayService';
+import { checkPaymentBinding, checkWebhookAuth, webhookAmountMatches } from '../utils/paymentVerification';
 import { env } from '../config/env';
+
+const PRO_AMOUNT_IN_PAISE = 399900;
+const PRO_CURRENCY = 'INR';
+const DEFAULT_WEBHOOK_SECRET = 'rzp_test_mock_webhook_secret';
 
 const router = Router();
 
@@ -120,6 +125,26 @@ router.post(
         throw new AppError('Payment signature verification failed.', 400, 'INVALID_PAYMENT_SIGNATURE');
       }
 
+      // Bind the verified payment to the order this server created for this
+      // workspace, and make sure the same payment cannot upgrade a second
+      // workspace. create-order stores razorpayOrderId on the subscription,
+      // so in live mode a missing stored order or a mismatch is rejected.
+      // Mock mode stays lenient when nothing was stored, to keep the local
+      // sandbox flow working.
+      const existingSubscription = await Subscription.findOne({ workspaceId });
+      const paymentOwner = await Subscription.findOne({ razorpayPaymentId });
+      const binding = checkPaymentBinding({
+        isMockMode: RazorpayService.isMockMode(),
+        storedOrderId: existingSubscription?.razorpayOrderId || null,
+        submittedOrderId: razorpayOrderId,
+        paymentId: razorpayPaymentId,
+        paymentOwnerWorkspaceId: paymentOwner ? paymentOwner.workspaceId.toString() : null,
+        workspaceId: workspaceId.toString(),
+      });
+      if (!binding.allowed) {
+        throw new AppError(`Payment could not be verified for this workspace: ${binding.reason}.`, 400, 'PAYMENT_BINDING_FAILED');
+      }
+
       // 30 days subscription period
       const nextMonth = new Date();
       nextMonth.setDate(nextMonth.getDate() + 30);
@@ -210,25 +235,57 @@ router.post(
 // POST /api/v1/billing/webhook - Webhook endpoint for Razorpay server-to-server events
 export const webhookHandler = async (req: any, res: Response, next: NextFunction) => {
   try {
-    const signature = req.headers['x-razorpay-signature'] as string;
-    const rawPayload = JSON.stringify(req.body);
+    const signature = req.headers['x-razorpay-signature'] as string | undefined;
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : null;
 
-    if (signature && !RazorpayService.verifyWebhookSignature(rawPayload, signature)) {
+    // Fail closed in live mode: require the signature header and verify the
+    // HMAC over the exact bytes Razorpay sent (captured in server/src/index.ts).
+    // A missing header must not skip verification, and a re-serialized body
+    // would not match the signature Razorpay computed. Mock mode (no Razorpay
+    // keys configured for local development) keeps accepting requests.
+    const authentic = checkWebhookAuth({
+      isMockMode: RazorpayService.isMockMode(),
+      signature,
+      rawBody,
+      fallbackBody: JSON.stringify(req.body ?? {}),
+      webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
+      defaultWebhookSecret: DEFAULT_WEBHOOK_SECRET,
+    });
+    if (!authentic) {
       throw new AppError('Invalid webhook signature', 400, 'INVALID_WEBHOOK_SIGNATURE');
     }
 
-    const event = req.body.event;
+    const event = req.body?.event;
     console.log(`[Razorpay Webhook] Received event: ${event}`);
 
     if (event === 'payment.captured' || event === 'order.paid') {
-      const orderNotes = req.body.payload?.payment?.entity?.notes || req.body.payload?.order?.entity?.notes;
+      const paymentEntity = req.body.payload?.payment?.entity;
+      const orderEntity = req.body.payload?.order?.entity;
+      const orderNotes = paymentEntity?.notes || orderEntity?.notes;
       const workspaceId = orderNotes?.workspaceId;
+      const amountInPaise = paymentEntity?.amount ?? orderEntity?.amount;
+      const currency = paymentEntity?.currency || orderEntity?.currency;
 
-      if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
-        await Workspace.findByIdAndUpdate(workspaceId, { plan: 'pro' });
+      if (!webhookAmountMatches({ amountInPaise, currency, expectedAmountInPaise: PRO_AMOUNT_IN_PAISE, expectedCurrency: PRO_CURRENCY })) {
+        console.warn('[Razorpay Webhook] Ignoring paid event with mismatched amount or currency for workspace:', workspaceId);
+      } else if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
+        const workspaceObjectId = new mongoose.Types.ObjectId(workspaceId);
+        await Workspace.findByIdAndUpdate(workspaceObjectId, { plan: 'pro' });
+
+        // Mirror the verify-payment upgrade so a workspace upgraded only via
+        // webhook also gets a period end and the Pro monthly limit, instead
+        // of keeping the Free limit stored on the current UsageRecord.
+        const nextMonth = new Date();
+        nextMonth.setDate(nextMonth.getDate() + 30);
         await Subscription.findOneAndUpdate(
-          { workspaceId: new mongoose.Types.ObjectId(workspaceId) },
-          { plan: 'pro', status: 'active' },
+          { workspaceId: workspaceObjectId },
+          { plan: 'pro', status: 'active', currentPeriodEnd: nextMonth },
+          { upsert: true }
+        );
+        const currentYearMonth = UsageService.getCurrentYearMonth();
+        await UsageRecord.findOneAndUpdate(
+          { workspaceId: workspaceObjectId, yearMonth: currentYearMonth },
+          { limit: PLAN_LIMITS.pro },
           { upsert: true }
         );
       }
