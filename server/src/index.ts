@@ -20,7 +20,21 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: '10mb' }));
+// Keep the exact request bytes for the Razorpay webhook only. Razorpay signs
+// the raw body it sent, so the HMAC check in the webhook handler needs those
+// bytes, not a re-serialized copy of the parsed JSON. Other routes keep the
+// normal parsed-body behaviour and pay nothing for this.
+app.use(
+  express.json({
+    limit: '10mb',
+    verify: (req: Request & { rawBody?: string }, _res: Response, buf: Buffer) => {
+      const pathOnly = (req.originalUrl || '').split('?')[0];
+      if (pathOnly.endsWith('/billing/webhook')) {
+        req.rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 if (env.NODE_ENV !== 'test') {
