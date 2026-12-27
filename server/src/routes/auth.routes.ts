@@ -10,6 +10,7 @@ import { AppError } from '../middleware/errorHandler';
 import { validate } from '../middleware/validate';
 import { authenticateJWT, AuthenticatedRequest } from '../middleware/auth';
 import { authLimiter } from '../middleware/rateLimiter';
+import { linkPendingInvitesOnSignup } from '../services/inviteService';
 
 const router = Router();
 
@@ -88,6 +89,13 @@ router.post(
         userId: user._id,
         role: 'owner',
         status: 'active',
+      });
+
+      // Claim any workspace invites sent to this email before signup.
+      // They stay 'invited' — the user accepts or declines after login (#37).
+      await linkPendingInvitesOnSignup({
+        userId: user._id,
+        email: normalizedEmail,
       });
 
       const token = generateToken(user._id.toString());

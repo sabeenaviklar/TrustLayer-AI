@@ -9,6 +9,7 @@ import { requireWorkspaceMember, requireWorkspaceOwner } from '../middleware/wor
 import { validate } from '../middleware/validate';
 import { AppError } from '../middleware/errorHandler';
 import { UsageService } from '../services/usageService';
+import { createInvite, respondToInvite } from '../services/inviteService';
 
 const router = Router();
 
@@ -192,6 +193,8 @@ router.get(
 );
 
 // POST /api/v1/workspaces/:id/invites - Invite a member by email (Owner only)
+// The invite always starts as 'invited' — even for existing users and the
+// owner role — and only becomes active when the invitee accepts (#37).
 router.post(
   '/:id/invites',
   authenticateJWT,
@@ -200,67 +203,24 @@ router.post(
   async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const { email, role } = req.body;
-      const normalizedEmail = email.toLowerCase().trim();
       const workspaceId = new mongoose.Types.ObjectId(req.workspaceId);
 
-      // Check if user already exists
-      const targetUser = await User.findOne({ email: normalizedEmail });
-
-      if (targetUser) {
-        const existingMember = await Membership.findOne({
-          workspaceId,
-          userId: targetUser._id,
-        });
-
-        if (existingMember) {
-          throw new AppError('This user is already a member of this workspace.', 409, 'ALREADY_MEMBER');
-        }
-
-        const newMembership = await Membership.create({
-          workspaceId,
-          userId: targetUser._id,
-          role: role || 'member',
-          status: 'active',
-        });
-
-        return res.status(201).json({
-          success: true,
-          data: {
-            id: newMembership._id,
-            email: normalizedEmail,
-            role: newMembership.role,
-            status: 'active',
-            message: `User ${targetUser.name} added to workspace.`,
-          },
-          error: null,
-        });
-      }
-
-      // If user does not exist yet, create invited record
-      const existingInvite = await Membership.findOne({
+      const { membership, targetUser } = await createInvite({
         workspaceId,
-        invitedEmail: normalizedEmail,
-      });
-
-      if (existingInvite) {
-        throw new AppError('An invitation has already been sent to this email.', 409, 'ALREADY_INVITED');
-      }
-
-      const invite = await Membership.create({
-        workspaceId,
-        invitedEmail: normalizedEmail,
-        role: role || 'member',
-        status: 'invited',
+        email,
+        role,
       });
 
       res.status(201).json({
         success: true,
         data: {
-          id: invite._id,
-          email: normalizedEmail,
-          role: invite.role,
-          status: 'invited',
-          message: `Invitation recorded for ${normalizedEmail}.`,
+          id: membership._id,
+          email: email.toLowerCase().trim(),
+          role: membership.role,
+          status: membership.status,
+          message: targetUser
+            ? `Invitation sent to ${targetUser.name}. They will join once they accept.`
+            : `Invitation recorded for ${email.toLowerCase().trim()}.`,
         },
         error: null,
       });
@@ -269,6 +229,48 @@ router.post(
     }
   }
 );
+
+// POST /api/v1/workspaces/:id/invites/:membershipId/accept|decline
+// Only the invited user may respond. No requireWorkspaceMember here:
+// invitees are not active members yet, so that check would lock them out.
+for (const action of ['accept', 'decline'] as const) {
+  router.post(
+    `/:id/invites/:membershipId/${action}`,
+    authenticateJWT,
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id) ||
+            !mongoose.Types.ObjectId.isValid(req.params.membershipId)) {
+          throw new AppError('Invalid workspace or invitation ID format.', 400, 'INVALID_ID');
+        }
+
+        const membership = await respondToInvite({
+          workspaceId: req.params.id,
+          membershipId: req.params.membershipId,
+          userId: req.user!._id,
+          action,
+        });
+
+        res.status(200).json({
+          success: true,
+          data: {
+            id: membership._id,
+            workspaceId: membership.workspaceId,
+            role: membership.role,
+            status: membership.status,
+            message:
+              action === 'accept'
+                ? 'Invitation accepted. Welcome to the workspace.'
+                : 'Invitation declined.',
+          },
+          error: null,
+        });
+      } catch (error) {
+        next(error);
+      }
+    }
+  );
+}
 
 // DELETE /api/v1/workspaces/:id/members/:memberId - Remove a member (Owner only)
 router.delete(
