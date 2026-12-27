@@ -7,6 +7,7 @@ os.environ["CHROMA_TELEMETRY"] = "False"
 import hashlib
 import logging
 import re
+import threading
 import uuid
 from typing import List, Dict, Any, Optional
 
@@ -51,8 +52,10 @@ def sanitize_collection_name(workspace_id: str) -> str:
 
 class VectorStore:
     LEGACY_MIGRATION_BATCH_SIZE = 500
+    _lock_init_guard = threading.Lock()
 
     def __init__(self, persist_dir: Optional[str] = None):
+        self._lock = threading.RLock()
         self.persist_dir = persist_dir or settings.chroma_persist_dir
         os.makedirs(self.persist_dir, exist_ok=True)
         logger.info("Initializing ChromaDB PersistentClient at '%s'", self.persist_dir)
@@ -60,6 +63,17 @@ class VectorStore:
             path=self.persist_dir,
             settings=ChromaSettings(anonymized_telemetry=False),
         )
+
+    def _get_lock(self) -> threading.RLock:
+        """Return this instance's RLock, lazily initializing it if __init__ was bypassed."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            with self._lock_init_guard:
+                lock = getattr(self, "_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._lock = lock
+        return lock
 
     @staticmethod
     def _verify_collection_identity(collection, workspace_id: str):
@@ -76,6 +90,10 @@ class VectorStore:
             return self.client.get_collection(name=collection_name)
         except InvalidCollectionException:
             return None
+        except ValueError as exc:
+            if "does not exist" in str(exc).lower():
+                return None
+            raise
 
     def _migrate_legacy_workspace_records(
         self,
@@ -154,49 +172,50 @@ class VectorStore:
         never exposed directly: only records whose own workspace_id matches
         exactly are copied into the isolated collection.
         """
-        workspace_id = str(workspace_id)
-        collection_name = sanitize_collection_name(workspace_id)
+        with self._get_lock():
+            workspace_id = str(workspace_id)
+            collection_name = sanitize_collection_name(workspace_id)
 
-        collection = self._get_existing_collection(collection_name)
-        if collection is not None:
-            self._verify_collection_identity(collection, workspace_id)
-
-        legacy_name = legacy_sanitize_collection_name(workspace_id)
-        legacy_name_is_valid = (
-            3 <= len(legacy_name) <= 63
-            and legacy_name[0].isalnum()
-            and legacy_name[-1].isalnum()
-        )
-        legacy_collection = None
-        if legacy_name != collection_name and legacy_name_is_valid:
-            legacy_collection = self._get_existing_collection(legacy_name)
-
-        if legacy_collection is not None:
-            if collection is None:
-                collection = self.client.get_or_create_collection(
-                    name=collection_name,
-                    metadata={"workspace_id": workspace_id},
-                )
+            collection = self._get_existing_collection(collection_name)
+            if collection is not None:
                 self._verify_collection_identity(collection, workspace_id)
 
-            self._migrate_legacy_workspace_records(
-                legacy_collection,
-                collection,
-                workspace_id,
+            legacy_name = legacy_sanitize_collection_name(workspace_id)
+            legacy_name_is_valid = (
+                3 <= len(legacy_name) <= 63
+                and legacy_name[0].isalnum()
+                and legacy_name[-1].isalnum()
             )
-            return collection
+            legacy_collection = None
+            if legacy_name != collection_name and legacy_name_is_valid:
+                legacy_collection = self._get_existing_collection(legacy_name)
 
-        if collection is not None:
-            return collection
+            if legacy_collection is not None:
+                if collection is None:
+                    collection = self.client.get_or_create_collection(
+                        name=collection_name,
+                        metadata={"workspace_id": workspace_id},
+                    )
+                    self._verify_collection_identity(collection, workspace_id)
 
-        if not create:
-            return None
+                self._migrate_legacy_workspace_records(
+                    legacy_collection,
+                    collection,
+                    workspace_id,
+                )
+                return collection
 
-        collection = self.client.get_or_create_collection(
-            name=collection_name,
-            metadata={"workspace_id": workspace_id},
-        )
-        return self._verify_collection_identity(collection, workspace_id)
+            if collection is not None:
+                return collection
+
+            if not create:
+                return None
+
+            collection = self.client.get_or_create_collection(
+                name=collection_name,
+                metadata={"workspace_id": workspace_id},
+            )
+            return self._verify_collection_identity(collection, workspace_id)
 
     def get_collection(self, workspace_id: str):
         return self._get_workspace_collection(workspace_id, create=True)
@@ -211,30 +230,31 @@ class VectorStore:
         if not chunks:
             return 0
 
-        collection = self.get_collection(workspace_id)
-        ids = [
-            f"{document_id}_{i}_{uuid.uuid4().hex[:6]}"
-            for i in range(len(chunks))
-        ]
-        metadatas = [
-            {
-                "document_id": document_id,
-                "filename": filename,
-                "chunk_index": i,
-                "workspace_id": str(workspace_id),
-            }
-            for i in range(len(chunks))
-        ]
+        with self._get_lock():
+            collection = self.get_collection(workspace_id)
+            ids = [
+                f"{document_id}_{i}_{uuid.uuid4().hex[:6]}"
+                for i in range(len(chunks))
+            ]
+            metadatas = [
+                {
+                    "document_id": document_id,
+                    "filename": filename,
+                    "chunk_index": i,
+                    "workspace_id": str(workspace_id),
+                }
+                for i in range(len(chunks))
+            ]
 
-        collection.add(ids=ids, documents=chunks, metadatas=metadatas)
-        logger.info(
-            "Added %s chunks for doc '%s' (ID: %s) to workspace '%s'",
-            len(chunks),
-            filename,
-            document_id,
-            workspace_id,
-        )
-        return len(chunks)
+            collection.add(ids=ids, documents=chunks, metadatas=metadatas)
+            logger.info(
+                "Added %s chunks for doc '%s' (ID: %s) to workspace '%s'",
+                len(chunks),
+                filename,
+                document_id,
+                workspace_id,
+            )
+            return len(chunks)
 
     def query_similar(
         self,
@@ -243,25 +263,26 @@ class VectorStore:
         top_k: int = 5,
     ) -> List[Dict[str, Any]]:
         workspace_id = str(workspace_id)
-        collection = self._get_workspace_collection(workspace_id, create=False)
-        if collection is None:
-            return []
+        with self._get_lock():
+            collection = self._get_workspace_collection(workspace_id, create=False)
+            if collection is None:
+                return []
 
-        count = len(
-            collection.get(
+            count = len(
+                collection.get(
+                    where={"workspace_id": workspace_id},
+                    include=["metadatas"],
+                ).get("ids", [])
+            )
+            if count == 0:
+                return []
+
+            actual_k = min(top_k, count)
+            results = collection.query(
+                query_texts=[query_text],
+                n_results=actual_k,
                 where={"workspace_id": workspace_id},
-                include=["metadatas"],
-            ).get("ids", [])
-        )
-        if count == 0:
-            return []
-
-        actual_k = min(top_k, count)
-        results = collection.query(
-            query_texts=[query_text],
-            n_results=actual_k,
-            where={"workspace_id": workspace_id},
-        )
+            )
 
         output: List[Dict[str, Any]] = []
         if results and "documents" in results and results["documents"]:
@@ -294,52 +315,55 @@ class VectorStore:
 
     def delete_workspace(self, workspace_id: str):
         workspace_id = str(workspace_id)
-        collection = self._get_workspace_collection(workspace_id, create=False)
-        if collection is None:
+        with self._get_lock():
+            collection = self._get_workspace_collection(workspace_id, create=False)
+            if collection is None:
+                logger.info(
+                    "No collection found for workspace '%s'; nothing to delete.",
+                    workspace_id,
+                )
+                return
+
+            # Delete only this workspace's records; a legacy collection may have
+            # contained records belonging to multiple workspaces.
+            collection.delete(where={"workspace_id": workspace_id})
+            if collection.count() == 0:
+                self.client.delete_collection(name=collection.name)
+
             logger.info(
-                "No collection found for workspace '%s'; nothing to delete.",
+                "Deleted vector records for workspace '%s'",
                 workspace_id,
             )
-            return
-
-        # Delete only this workspace's records; a legacy collection may have
-        # contained records belonging to multiple workspaces.
-        collection.delete(where={"workspace_id": workspace_id})
-        if collection.count() == 0:
-            self.client.delete_collection(name=collection.name)
-
-        logger.info(
-            "Deleted vector records for workspace '%s'",
-            workspace_id,
-        )
 
     def delete_document(self, workspace_id: str, document_id: str):
         workspace_id = str(workspace_id)
-        collection = self.get_collection(workspace_id)
-        collection.delete(
-            where={
-                "$and": [
-                    {"document_id": str(document_id)},
-                    {"workspace_id": workspace_id},
-                ]
-            }
-        )
-        logger.info(
-            "Deleted document '%s' from workspace '%s'",
-            document_id,
-            workspace_id,
-        )
+        with self._get_lock():
+            collection = self.get_collection(workspace_id)
+            collection.delete(
+                where={
+                    "$and": [
+                        {"document_id": str(document_id)},
+                        {"workspace_id": workspace_id},
+                    ]
+                }
+            )
+            logger.info(
+                "Deleted document '%s' from workspace '%s'",
+                document_id,
+                workspace_id,
+            )
 
     def count(self, workspace_id: str) -> int:
         workspace_id = str(workspace_id)
-        collection = self._get_workspace_collection(workspace_id, create=False)
-        if collection is None:
-            return 0
-        records = collection.get(
-            where={"workspace_id": workspace_id},
-            include=["metadatas"],
-        )
-        return len(records.get("ids") or [])
+        with self._get_lock():
+            collection = self._get_workspace_collection(workspace_id, create=False)
+            if collection is None:
+                return 0
+            records = collection.get(
+                where={"workspace_id": workspace_id},
+                include=["metadatas"],
+            )
+            return len(records.get("ids") or [])
 
 
 # Global singleton
