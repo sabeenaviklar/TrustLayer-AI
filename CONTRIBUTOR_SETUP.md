@@ -37,6 +37,8 @@ cp .env.example .env
 ```
 *(The default `.env.example` is fully pre-configured to work out of the box with zero external accounts or payment keys required).*
 
+Optionally, tune how strictly claims are judged with the "Verification Tuning" variables in `.env.example` (for example `SUPPORTED_THRESHOLD`). With the dev compose file, add them under the `ai-service` `environment:` list in `docker-compose.dev.yml`.
+
 ### 3. Spin Up Development Containers
 Use the dedicated development compose file which mounts local source code directories for live hot-reloading:
 ```bash
@@ -212,5 +214,6 @@ docker compose -f docker-compose.dev.yml exec server npm run seed
 
 ## 🤝 Next Steps
 - Pick an issue labeled [`good-first-issue`](https://github.com/sabeenaviklar/TrustLayer-AI/labels/good-first-issue) or check the levels in [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Participating in Open Source Programs?** If you are contributing for **Winter of Code Social (WoCS)** or **Nexus Spring of Code (NSoC)**, please mention your program when requesting an issue assignment and in your PR description.
 - Create a feature branch: `git checkout -b feature/my-feature-name`.
 - Have questions? Feel free to ask directly in your issue thread!
