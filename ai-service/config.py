@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     verdict_supported_cutoff: float = Field(75.0, ge=0, le=100)  # min reliability score for overall SUPPORTED
     verdict_contradicted_cutoff: float = Field(50.0, ge=0, le=100)  # reliability score below this is overall CONTRADICTED
 
+    # NLI inference batching/concurrency (limits peak tensor memory per request)
+    nli_batch_size: int = Field(16, ge=1, le=256)  # max (premise, hypothesis) pairs per forward pass
+    nli_max_concurrency: int = Field(1, ge=1, le=64)  # max simultaneous NLI inference calls
+
     @model_validator(mode="after")
     def _check_cutoff_order(self):
         if self.verdict_contradicted_cutoff > self.verdict_supported_cutoff:

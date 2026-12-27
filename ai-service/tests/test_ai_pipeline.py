@@ -1,5 +1,6 @@
 import io
 import pytest
+from pipeline.nli import nli_model
 from schemas import ClaimVerdict
 
 SAMPLE_DOC_TEXT = (
@@ -110,3 +111,36 @@ def test_ingest_empty_file(client):
     response = client.post("/ingest", files=files, data={"workspace_id": "ws_empty"})
     assert response.status_code == 400
     assert response.json()["success"] is False
+
+
+def test_real_nli_batched_matches_unbatched():
+    pairs = [
+        (
+            "The headquarters of TrustLayer is located in San Francisco, California.",
+            "TrustLayer is based in San Francisco.",
+        ),
+        (
+            "TrustLayer was founded in 2024 to combat artificial intelligence hallucinations.",
+            "TrustLayer was founded in 1990.",
+        ),
+        (
+            "TrustLayer offers two pricing plans: Free Plan with 100 checks per month, and Pro Plan with 5,000 checks per month.",
+            "The Pro Plan includes 5,000 checks per month.",
+        ),
+        (
+            "Customers must not share their API keys with unauthorized third parties.",
+            "The capital of Mars is Olympus Mons City.",
+        ),
+        (
+            "The system utilizes cross-encoder NLI models to score whether AI answers are supported by source documents.",
+            "TrustLayer uses cross-encoder NLI models.",
+        ),
+    ]
+
+    unbatched = nli_model.predict_batch(pairs, batch_size=len(pairs))
+    batched = nli_model.predict_batch(pairs, batch_size=2)
+
+    assert len(batched) == len(unbatched) == len(pairs)
+    for batched_scores, unbatched_scores in zip(batched, unbatched):
+        for label in ("entailment", "contradiction", "neutral"):
+            assert batched_scores[label] == pytest.approx(unbatched_scores[label], abs=1e-4)

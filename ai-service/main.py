@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 import logging
@@ -7,6 +8,7 @@ from typing import Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from config import settings
 from schemas import (
@@ -34,6 +36,8 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing TrustLayer AI Service...")
     logger.info(f"Target NLI Model: {settings.nli_model}")
     logger.info(f"ChromaDB Storage: {settings.chroma_persist_dir}")
+    app.state.check_semaphore = asyncio.Semaphore(settings.nli_max_concurrency)
+    app.state.check_semaphore_loop = asyncio.get_running_loop()
     try:
         # Pre-load NLI model once at startup
         nli_model.load()
@@ -44,7 +48,21 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    app.state.check_semaphore = None
+    app.state.check_semaphore_loop = None
     logger.info("Shutting down TrustLayer AI Service...")
+
+
+def _get_check_semaphore() -> asyncio.Semaphore:
+    """Return the event-loop-bound semaphore gating concurrent /check executions."""
+    loop = asyncio.get_running_loop()
+    semaphore = getattr(app.state, "check_semaphore", None)
+    bound_loop = getattr(app.state, "check_semaphore_loop", None)
+    if semaphore is None or bound_loop is not loop:
+        semaphore = asyncio.Semaphore(settings.nli_max_concurrency)
+        app.state.check_semaphore = semaphore
+        app.state.check_semaphore_loop = loop
+    return semaphore
 
 app = FastAPI(
     title="TrustLayer AI Scoring Service",
@@ -125,6 +143,32 @@ async def health():
         error=None
     )
 
+def _ingest_document_sync(
+    content_bytes: bytes,
+    filename: str,
+    workspace_id: str,
+    doc_id: str,
+):
+    """Blocking extract/chunk/embed work, executed in a worker thread."""
+    # Extract text from PDF or TXT
+    text = extract_text_from_bytes(content_bytes, filename)
+    if not text:
+        raise HTTPException(status_code=400, detail="No readable text could be extracted from this document.")
+
+    # Chunk text
+    chunks = chunk_document(text, chunk_size=500, chunk_overlap=100)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="Document could not be partitioned into text chunks.")
+
+    # Store in ChromaDB
+    added_count = vector_store.add_chunks(
+        workspace_id=workspace_id,
+        document_id=doc_id,
+        filename=filename,
+        chunks=chunks
+    )
+    return added_count, len(text)
+
 @app.post("/ingest", response_model=ApiResponse)
 async def ingest_document(
     file: UploadFile = File(..., description="PDF or TXT document"),
@@ -151,22 +195,12 @@ async def ingest_document(
         if len(content_bytes) == 0:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-        # Extract text from PDF or TXT
-        text = extract_text_from_bytes(content_bytes, filename)
-        if not text:
-            raise HTTPException(status_code=400, detail="No readable text could be extracted from this document.")
-
-        # Chunk text
-        chunks = chunk_document(text, chunk_size=500, chunk_overlap=100)
-        if not chunks:
-            raise HTTPException(status_code=400, detail="Document could not be partitioned into text chunks.")
-
-        # Store in ChromaDB
-        added_count = vector_store.add_chunks(
-            workspace_id=workspace_id,
-            document_id=doc_id,
-            filename=filename,
-            chunks=chunks
+        added_count, characters_count = await run_in_threadpool(
+            _ingest_document_sync,
+            content_bytes,
+            filename,
+            workspace_id,
+            doc_id,
         )
 
         return ApiResponse(
@@ -176,7 +210,7 @@ async def ingest_document(
                 document_id=doc_id,
                 filename=filename,
                 chunks_count=added_count,
-                characters_count=len(text)
+                characters_count=characters_count
             ).model_dump(),
             error=None
         )
@@ -200,12 +234,14 @@ async def check_answer(request: CheckRequest):
     logger.info(f"Running hallucination check for workspace '{request.workspace_id}'")
 
     try:
-        result: CheckResultData = check_hallucinations(
-            question=request.question,
-            answer=request.answer,
-            workspace_id=request.workspace_id,
-            regenerate=request.regenerate or False
-        )
+        async with _get_check_semaphore():
+            result: CheckResultData = await run_in_threadpool(
+                check_hallucinations,
+                request.question,
+                request.answer,
+                request.workspace_id,
+                request.regenerate or False,
+            )
 
         return ApiResponse(
             success=True,
@@ -220,7 +256,7 @@ async def check_answer(request: CheckRequest):
 async def delete_workspace_index(workspace_id: str):
     """Clears all vector chunks indexed for a specific workspace."""
     try:
-        vector_store.delete_workspace(workspace_id)
+        await run_in_threadpool(vector_store.delete_workspace, workspace_id)
         return ApiResponse(
             success=True,
             data={"message": f"Successfully deleted knowledge index for workspace '{workspace_id}'"},

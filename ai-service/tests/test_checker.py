@@ -87,6 +87,10 @@ def test_unverifiable_weight_and_cutoffs_are_configurable(run_check, monkeypatch
     {"retrieval_max_distance": 0},
     {"unverifiable_weight": 101},
     {"verdict_contradicted_cutoff": 90, "verdict_supported_cutoff": 60},
+    {"nli_batch_size": 0},
+    {"nli_batch_size": 257},
+    {"nli_max_concurrency": 0},
+    {"nli_max_concurrency": 65},
 ])
 def test_invalid_settings_fail_at_startup(override):
     with pytest.raises(ValidationError):
@@ -96,6 +100,18 @@ def test_invalid_settings_fail_at_startup(override):
 def test_settings_read_environment_variables(monkeypatch):
     monkeypatch.setenv("SUPPORTED_THRESHOLD", "0.8")
     assert Settings(_env_file=None).supported_threshold == 0.8
+
+
+def test_nli_batching_settings_defaults_and_env(monkeypatch):
+    defaults = Settings(_env_file=None)
+    assert defaults.nli_batch_size == 16
+    assert defaults.nli_max_concurrency == 1
+
+    monkeypatch.setenv("NLI_BATCH_SIZE", "4")
+    monkeypatch.setenv("NLI_MAX_CONCURRENCY", "2")
+    configured = Settings(_env_file=None)
+    assert configured.nli_batch_size == 4
+    assert configured.nli_max_concurrency == 2
 
 
 TWO_CHUNKS = [chunk("c1", "The plan costs ten dollars."), chunk("c2", "The plan is free of charge.")]
