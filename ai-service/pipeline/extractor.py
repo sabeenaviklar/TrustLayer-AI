@@ -11,6 +11,8 @@ def clean_text(text: str) -> str:
     text = text.replace("\xa0", " ").replace("\t", " ")
     # Replace carriage returns
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Strip non-printable ASCII control characters (preserving newlines)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
     # Collapse 3+ newlines to 2
     text = re.sub(r"\n{3,}", "\n\n", text)
     # Collapse multiple inline spaces to one
