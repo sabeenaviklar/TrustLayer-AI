@@ -184,3 +184,5 @@ def test_split_into_claims_preserves_filtering_and_fallback():
     assert split_into_claims("   ") == []
     assert split_into_claims("Complete claim here.\nUS") == ["Complete claim here."]
     assert split_into_claims("US UK EU") == ["US UK EU"]
+    assert split_into_claims("US") == ["US"]
+    assert split_into_claims("US\nUK\nEU") == ["US\nUK\nEU"]
