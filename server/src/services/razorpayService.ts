@@ -1,5 +1,5 @@
-import crypto from 'crypto';
 import { env } from '../config/env';
+import { checkWebhookAuth, verifyCheckoutHmac } from '../utils/paymentVerification';
 
 export interface RazorpayOrder {
   id: string;
@@ -95,39 +95,33 @@ export class RazorpayService {
   }): boolean {
     const { orderId, paymentId, signature } = params;
 
-    // Allow mock verification in mock mode
-    if (this.isMockMode() || orderId.startsWith('order_mock_')) {
+    // Mock checkout is accepted only when this server is running with mock
+    // keys. An order_mock_ prefix on its own proves nothing: a client can
+    // invent that prefix on a live deployment, so it must not bypass the
+    // HMAC check here.
+    if (this.isMockMode()) {
       return Boolean(paymentId && orderId);
     }
 
-    // Live Razorpay signature check: HMAC_SHA256(order_id + "|" + payment_id, secret)
-    const expectedSignature = crypto
-      .createHmac('sha256', env.RAZORPAY_KEY_SECRET)
-      .update(`${orderId}|${paymentId}`)
-      .digest('hex');
-
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature),
-      Buffer.from(signature)
-    );
+    return verifyCheckoutHmac({
+      orderId,
+      paymentId,
+      signature,
+      secret: env.RAZORPAY_KEY_SECRET,
+    });
   }
 
   /**
    * Verify incoming Razorpay webhook signature
    */
   static verifyWebhookSignature(payload: string, signature: string): boolean {
-    if (this.isMockMode()) {
-      return true;
-    }
-
-    const expectedSignature = crypto
-      .createHmac('sha256', env.RAZORPAY_WEBHOOK_SECRET)
-      .update(payload)
-      .digest('hex');
-
-    return crypto.timingSafeEqual(
-      Buffer.from(expectedSignature),
-      Buffer.from(signature)
-    );
+    return checkWebhookAuth({
+      isMockMode: this.isMockMode(),
+      signature,
+      rawBody: payload,
+      fallbackBody: payload,
+      webhookSecret: env.RAZORPAY_WEBHOOK_SECRET,
+      defaultWebhookSecret: 'rzp_test_mock_webhook_secret',
+    });
   }
 }
