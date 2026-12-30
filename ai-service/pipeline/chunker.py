@@ -6,8 +6,8 @@ _LIST_MARKER = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _DOT = "\ue000"  # private-use placeholder for protected abbreviation dots
 
-def split_sentences(text: str) -> List[str]:
-    """Splits a block of text into distinct sentences."""
+def _split_sentences(text: str) -> List[str]:
+    """Splits text into non-empty sentences without discarding short fragments."""
     if not text:
         return []
 
@@ -19,10 +19,14 @@ def split_sentences(text: str) -> List[str]:
         line = _LIST_MARKER.sub("", line).strip()
         for part in _SENTENCE_END.split(line):
             sentence = part.replace(_DOT, ".").strip()
-            if len(sentence) > 3:
+            if sentence:
                 sentences.append(sentence)
 
     return sentences
+
+def split_sentences(text: str) -> List[str]:
+    """Splits a block of text into distinct sentences, omitting fragments of three characters or fewer."""
+    return [sentence for sentence in _split_sentences(text) if len(sentence) > 3]
 
 def split_into_claims(answer: str) -> List[str]:
     """
@@ -54,7 +58,7 @@ def chunk_document(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -
         if len(paragraph) <= chunk_size:
             units.append(paragraph)
             continue
-        for sentence in split_sentences(paragraph):
+        for sentence in _split_sentences(paragraph):
             units.extend([sentence] if len(sentence) <= chunk_size else _hard_split(sentence, chunk_size, chunk_overlap))
 
     # Pack units into chunks, carrying the tail of the previous chunk as overlap when it fits
