@@ -8,9 +8,9 @@ class ClaimVerdict(str, Enum):
     UNVERIFIABLE = "UNVERIFIABLE"
 
 class NLIScores(BaseModel):
-    entailment: float = 0.0
-    contradiction: float = 0.0
-    neutral: float = 0.0
+    entailment: float = Field(0.0, ge=0.0, le=1.0)
+    contradiction: float = Field(0.0, ge=0.0, le=1.0)
+    neutral: float = Field(0.0, ge=0.0, le=1.0)
 
 class ClaimResult(BaseModel):
     claim: str
