@@ -124,6 +124,13 @@ router.post(
         savedDoc.status = 'failed';
         savedDoc.errorMessage = aiErr.message || 'AI embedding indexing failed';
         await savedDoc.save();
+        if (filePath && fs.existsSync(filePath)) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch (unlinkErr) {
+            console.warn(`Could not delete failed upload ${filePath}: ${unlinkErr}`);
+          }
+        }
         throw aiErr;
       }
 
