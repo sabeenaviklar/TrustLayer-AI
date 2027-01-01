@@ -1,6 +1,6 @@
 from typing import Optional, List, Dict, Any
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 class ClaimVerdict(str, Enum):
     SUPPORTED = "SUPPORTED"
@@ -25,6 +25,14 @@ class CheckRequest(BaseModel):
     answer: str = Field(..., min_length=1, description="The AI generated answer to verify")
     workspace_id: str = Field(..., min_length=1, description="Workspace ID scoping the document collection")
     regenerate: Optional[bool] = Field(False, description="Enable self-consistency regeneration check")
+
+    @field_validator("question", "answer", "workspace_id")
+    @classmethod
+    def _reject_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must not be empty or whitespace")
+        return stripped
 
 class CheckResultData(BaseModel):
     workspace_id: str
